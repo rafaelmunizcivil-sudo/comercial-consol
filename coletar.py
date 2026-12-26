@@ -90,6 +90,8 @@ INTERVALO = 0.6            # segundos minimos entre duas requisicoes (somando to
 TEMPO_MAXIMO_MIN = 75      # nunca passar disso (o GitHub corta em 90); o que ficar pendente e pulado
 PAGINAS_MAXIMO = 200
 MINIMO_DE_SUCESSO = 0.0    # guarda o resultado parcial (a lista anterior nao e apagada); so falha se nada deu certo
+PNCP_DESISTIR_MIN = 10     # se o PNCP nao responder NENHUMA consulta nesse tempo, considera fora do ar e segue sem ele
+PNCP_FORA_ALERTA_H = 24    # so marca a coleta como "falhou" (e-mail do GitHub) se o PNCP estiver fora ha mais que isso
 
 API = "https://pncp.gov.br/api/consulta/v1/contratacoes/proposta"
 # Orgaos que so cuidam de rodovia: tudo deles (que nao seja barrado) interessa.
@@ -205,6 +207,17 @@ def linha_md(r):
 
 _trava = threading.Lock()
 _proxima = [0.0]       # instante em que a proxima requisicao pode sair (vale para todas as consultas)
+_pncp = {"inicio": None, "sucessos": 0}   # para perceber logo quando o PNCP esta fora do ar
+
+
+class PncpForaDoAr(Exception):
+    pass
+
+
+def _pncp_fora():
+    """Verdadeiro se, desde o inicio da coleta, o PNCP nao respondeu nenhuma consulta por PNCP_DESISTIR_MIN minutos."""
+    ini = _pncp["inicio"]
+    return bool(ini) and _pncp["sucessos"] == 0 and time.time() - ini > PNCP_DESISTIR_MIN * 60
 
 
 def _esperar_vez(extra=0.0):
@@ -222,13 +235,18 @@ def _esperar_vez(extra=0.0):
 def pedir(url, tentativas=7):
     ultimo = None
     for i in range(tentativas):
+        if _pncp_fora():
+            raise PncpForaDoAr("o PNCP nao respondeu nenhuma consulta em %d min" % PNCP_DESISTIR_MIN)
         _esperar_vez()
         try:
             req = urllib.request.Request(url, headers={
                 "Accept": "application/json", "User-Agent": "CONSOL-RadarLicitacoes/2.0"})
             with urllib.request.urlopen(req, timeout=60) as r:
                 corpo = r.read()
-            return json.loads(corpo) if corpo else {"data": [], "totalPaginas": 0}
+            resposta = json.loads(corpo) if corpo else {"data": [], "totalPaginas": 0}
+            with _trava:
+                _pncp["sucessos"] += 1
+            return resposta
         except urllib.error.HTTPError as e:
             ultimo = e
             if e.code == 400:
@@ -866,6 +884,7 @@ def coletar():
     pares = [(u, m) for m in MODALIDADES for u in UFS]
     limite_encerradas = iso(agora() - timedelta(days=DIAS_GUARDAR))
     coletados, ok, erros = {}, 0, []
+    _pncp["inicio"], _pncp["sucessos"] = inicio, 0
 
     def rodada(lista):
         nonlocal ok
@@ -884,17 +903,22 @@ def coletar():
                 if feitas % 10 == 0:
                     print("  progresso: %d de %d consultas (%d min)" % (feitas, len(lista), (time.time() - inicio) / 60), flush=True)
                 for r in registros:
-                    rec = normalizar(r)
-                    enc = rec["encerramento"]
-                    if isinstance(enc, str) and enc < limite_encerradas:
+                    try:
+                        rec = normalizar(r)
+                        enc = rec["encerramento"]
+                        if isinstance(enc, str) and enc < limite_encerradas:
+                            continue
+                        classificar(rec)
+                    except Exception as e:  # noqa: BLE001 - um registro esquisito nao derruba a coleta
+                        print("  aviso: registro ignorado em %s/%s (%s)" % (u, m, e))
                         continue
-                    classificar(rec)
                     if rec["relevante"] or rec["rodoviario"]:
                         coletados[rec["id"]] = rec
         return falhas
 
     falhas = rodada(pares)
-    if falhas and time.time() < prazo_final:      # uma segunda chance para o que falhou
+    pncp_fora = ok == 0 and _pncp["sucessos"] == 0
+    if falhas and time.time() < prazo_final and not pncp_fora:      # uma segunda chance para o que falhou
         print("Repetindo %d consulta(s) que falharam..." % len(falhas))
         falhas = rodada([(u, m) for u, m, _ in falhas])
     erros = ["%s/%s: %s" % f for f in falhas]
@@ -917,17 +941,36 @@ def coletar():
           % (ok, len(pares), time.time() - inicio, len(coletados)))
     for e in erros[:15]:
         print("  erro:", e)
-    if ok == 0 or ok < len(pares) * MINIMO_DE_SUCESSO:
-        print("Nenhuma consulta deu certo; a lista anterior foi mantida.")
+    if ok < len(pares) * MINIMO_DE_SUCESSO:
+        print("Poucas consultas deram certo; a lista anterior foi mantida.")
         sys.exit(1)
 
     anterior = ler_json(ARQUIVO, {})
+    # Quando o PNCP esta fora do ar, a coleta NAO falha mais: guarda o que veio dos sites proprios,
+    # mantem as licitacoes do PNCP da coleta anterior e mantem a data "gerado_em" antiga (o site
+    # avisa quando a lista passa de um dia). So falha se o PNCP estiver fora ha mais de PNCP_FORA_ALERTA_H horas.
+    pncp_ok = ok > 0
+    alerta_pncp = False
+    if not pncp_ok:
+        ultimo = anterior.get("gerado_em") if isinstance(anterior, dict) else None
+        horas = None
+        if isinstance(ultimo, str):
+            try:
+                horas = (agora() - datetime.fromisoformat(ultimo[:19])).total_seconds() / 3600
+            except ValueError:
+                horas = None
+        alerta_pncp = horas is None or horas > PNCP_FORA_ALERTA_H
+        msg = ("Nenhuma consulta ao PNCP deu certo (PNCP fora do ar ou lento demais). "
+               "Mantidas as licitacoes da coleta anterior; ultima coleta boa do PNCP: %s." % (ultimo or "nenhuma"))
+        print(msg)
+        print("::%s title=PNCP fora do ar::%s" % ("error" if alerta_pncp else "warning", msg), flush=True)
     antigos = {r["id"]: classificar(r) for r in lista_de_itens(anterior) if r.get("id")}   # reaplica as regras atuais
     primeira = not antigos
     if lista_derpr:     # a pagina do DER-PR so lista o que esta aberto e nao tem prazo: o que sumiu dela saiu da lista
         for id_ in [i for i in antigos if str(i).startswith("derpr-") and i not in coletados]:
             del antigos[id_]
     agora_s = iso(agora())
+    gerado_s = agora_s if pncp_ok else (anterior.get("gerado_em") if isinstance(anterior, dict) else None) or agora_s
     novas = []
     for id_, rec in coletados.items():
         ant = antigos.get(id_)
@@ -939,7 +982,7 @@ def coletar():
     itens = [r for r in antigos.values() if (r["relevante"] or r["rodoviario"])
              and (not isinstance(r.get("encerramento"), str) or r["encerramento"] >= limite_encerradas)]
     itens.sort(key=lambda r: r.get("encerramento") or "9999")
-    gravar_json(ARQUIVO, {"gerado_em": agora_s, "consultas": len(pares),
+    gravar_json(ARQUIVO, {"gerado_em": gerado_s, "consultas": len(pares),
                           "consultas_com_erro": len(pares) - ok, "itens": itens})
     print("Lista gravada: %d licitacoes (%d novas relevantes)" % (len(itens), len(novas)))
 
@@ -956,6 +999,14 @@ def coletar():
             corpo += "\n... e mais %d. Veja todas no site.\n" % (len(novas) - 30)
         with open("novas.md", "w", encoding="utf-8") as f:
             f.write(corpo)
+
+    # alerta.md faz o ultimo passo do workflow falhar (depois de guardar a lista), para o GitHub avisar por e-mail
+    if os.path.exists("alerta.md"):
+        os.remove("alerta.md")
+    if alerta_pncp:
+        with open("alerta.md", "w", encoding="utf-8") as f:
+            f.write("O PNCP esta fora do ar (ou sem responder) ha mais de %d h. Ultima coleta boa do PNCP: %s.\n"
+                    % (PNCP_FORA_ALERTA_H, gerado_s))
 
 
 def prazos():
