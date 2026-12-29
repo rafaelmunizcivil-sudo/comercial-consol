@@ -12,6 +12,7 @@ Modos:
   python coletar.py            coleta e grava licitacoes.json (+ novas.md se houver novas)
   python coletar.py --prazos   le licitacoes.json e grava prazos.md (o que encerra logo)
 """
+import codecs
 import json
 import os
 import threading
@@ -324,7 +325,9 @@ def normalizar(r):
 # ------------------------------------------------------------------- GOINFRA (site proprio)
 # A GOINFRA divulga no portal SGL; parte do que publica la nao aparece no PNCP.
 
-GOINFRA_URLS = ["http://sgl.goinfra.go.gov.br/portal_licitacao/index.php",
+# A pagina inicial mostra so as 5 mais novas; a primeira da lista abaixo traz todas as "em andamento".
+GOINFRA_URLS = ["https://sgl.goinfra.go.gov.br/portal_licitacao/index.php?pesquisa=1&modalidade=0&edital=&situacao=A",
+                "http://sgl.goinfra.go.gov.br/portal_licitacao/index.php",
                 "https://sgl.goinfra.go.gov.br/portal_licitacao/index.php"]
 GOINFRA_BASE = "http://sgl.goinfra.go.gov.br/portal_licitacao/"
 GOINFRA_MODALIDADES = {"PE": "Pregão Eletrônico", "PE SRP": "Pregão Eletrônico (SRP)", "PP": "Pregão Presencial",
@@ -379,17 +382,20 @@ class _Tabelas(HTMLParser):
                     self.secao = "concluidas"
 
 
-def _ler_pagina(url):
+def _byte_latin1(erro):
+    """Paginas que misturam UTF-8 com algum byte em Latin-1 (caso da GOINFRA): corrige so o byte, nao a pagina toda."""
+    return erro.object[erro.start:erro.end].decode("cp1252", "replace"), erro.end
+
+
+codecs.register_error("byte_latin1", _byte_latin1)
+
+
+def _ler_pagina(url, tempo=60):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (CONSOL-RadarLicitacoes/2.0)",
                                                "Accept": "text/html"})
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=tempo) as r:
         bruto = r.read()
-    for cod in ("utf-8", "latin-1"):
-        try:
-            return bruto.decode(cod)
-        except UnicodeDecodeError:
-            continue
-    return bruto.decode("utf-8", "replace")
+    return bruto.decode("utf-8", "byte_latin1")
 
 
 def interpretar_goinfra(html):
@@ -420,7 +426,7 @@ def interpretar_goinfra(html):
             num_ano = re.search(r"(\d+)\s*/\s*(\d{4})", ed["texto"])
             href = ed["href"]
             if href and not href.lower().startswith("http"):
-                href = urllib.parse.urljoin(GOINFRA_BASE, href)
+                href = urllib.parse.urljoin(GOINFRA_BASE, href.strip())
             idl = re.search(r"idLicitacao=(\d+)", href or "")
             lote = (l[c_lote]["texto"] if c_lote is not None and c_lote < len(l) else "").strip()
             cod = (l[c_mod]["texto"] if c_mod is not None and c_mod < len(l) else "").strip()
@@ -436,6 +442,10 @@ def interpretar_goinfra(html):
                     enc = "%s-%s-%sT%s:%s:%s" % (m.group(3), m.group(2), m.group(1), m.group(4) or "00", m.group(5) or "00", m.group(6) or "00")
             objeto = l[c_obj]["texto"].strip().strip('"').strip()
             if not (num_ano or idl) or not objeto:
+                continue
+            # a lista completa guarda anos de sessoes passadas; sem data, so vale o edital deste ano ou do proximo
+            if (enc and enc < iso(agora() - timedelta(days=DIAS_GUARDAR))) or (
+                    not enc and num_ano and int(num_ano.group(2)) < agora().year):
                 continue
             itens.append({
                 "id": "goinfra-%s-%s" % (idl.group(1) if idl else ed["texto"], lote or "0"),
@@ -816,6 +826,458 @@ def coletar_ro():
         return None
 
 
+# ------------------------------------------------------------------- outras fontes lidas direto
+# Cada fonte tem um interpretar_X (texto da pagina -> lista de registros, sem internet: da para testar com amostras)
+# e um coletar_X (busca as paginas). Uma fonte fora do ar so gera um aviso; as outras seguem.
+# Para desligar uma fonte, apague a linha dela em FONTES_NOVAS.
+
+MESES = {"janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4, "maio": 5, "junho": 6, "julho": 7, "agosto": 8,
+         "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12}
+FONTES_NOVAS_TEMPO_MAX = 480     # segundos: fonte que passar disso para de abrir paginas e entrega o que ja leu
+
+
+class _TextoELinks(HTMLParser):
+    """Texto da pagina com quebra de linha a cada bloco e cada link marcado como [[endereco]] antes do seu texto."""
+    BLOCOS = {"br", "p", "div", "tr", "li", "ul", "table", "blockquote", "article", "section", "td", "th",
+              "h1", "h2", "h3", "h4", "h5", "hr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.partes, self._ignorar = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._ignorar += 1
+        elif tag in self.BLOCOS:
+            self.partes.append("\n")
+        elif tag == "a":
+            self.partes.append("[[%s]]" % (dict(attrs).get("href") or "").strip())
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._ignorar = max(0, self._ignorar - 1)
+        elif tag in self.BLOCOS:
+            self.partes.append("\n")
+
+    def handle_data(self, d):
+        if not self._ignorar:
+            self.partes.append(re.sub(r"\s+", " ", d))
+
+
+def texto_e_links(html):
+    p = _TextoELinks()
+    p.feed(html)
+    linhas = (re.sub(r"\s+", " ", l).strip() for l in "".join(p.partes).split("\n"))
+    return "\n".join(l for l in linhas if l)
+
+
+def sem_links(t):
+    return re.sub(r"\s+", " ", re.sub(r"\[\[.*?\]\]", " ", t or "")).strip()
+
+
+def ler_data(texto):
+    """Primeira data do texto (05/02/2027, ou 5 de fevereiro de 2027), com a hora que vier logo depois. None se nao houver."""
+    t = sem_acento(texto)
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", t)
+    if m:
+        dia, mes, ano = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        m = re.search(r"(\d{1,2})[oº]?\s+de\s+([a-z]+)\s+(?:de\s+)?(\d{4})", t)
+        if not m or m.group(2) not in MESES:
+            return None
+        dia, mes, ano = int(m.group(1)), MESES[m.group(2)], int(m.group(3))
+    h = re.search(r"\b(\d{1,2})\s*(?:h|:)\s*(\d{2})?", t[m.end():m.end() + 40])
+    hora, minuto = (int(h.group(1)), int(h.group(2) or 0)) if h else (0, 0)
+    try:
+        return iso(datetime(ano, mes, dia, hora, minuto))
+    except ValueError:
+        return None
+
+
+def ler_valor(texto):
+    m = re.search(r"R\$\s*([\d.]+,\d{2})", texto or "")
+    return float(m.group(1).replace(".", "").replace(",", ".")) if m else None
+
+
+def ja_passou(encerramento):
+    return isinstance(encerramento, str) and encerramento < iso(agora() - timedelta(days=1))
+
+
+def registro(id_, orgao, uf, objeto, numero, ano, encerramento, link, fonte, casar, **mais):
+    r = {"id": id_, "orgao": orgao, "unidade": "", "uf": uf, "municipio": "", "objeto": sem_links(objeto),
+         "modalidade": "Licitação", "situacao": "Aberta", "numero": str(numero), "ano": int(ano) if ano else None,
+         "abertura": encerramento, "encerramento": encerramento, "valor": None,
+         "link_pncp": "", "link_origem": link, "fonte": fonte, "_casar": casar}
+    r.update(mais)
+    return r
+
+
+# --- Banco Mundial: selecoes de consultoria dos programas rodoviarios que ele financia nos estados.
+# Seguem as regras do banco, entao podem nao sair no PNCP. O banco publica a lista em formato aberto (JSON).
+BM_API = "https://search.worldbank.org/api/v2/procnotices?" + urllib.parse.urlencode({
+    "format": "json", "project_ctry_name_exact": "Brazil", "rows": 100, "os": 0,
+    "srt": "submission_deadline_date", "order": "desc",
+    "fl": "id,notice_type,noticedate,submission_deadline_date,submission_deadline_time,project_name,"
+          "bid_reference_no,bid_description,procurement_group,procurement_method_name,contact_organization"})
+RX_BM_RODOVIA = re.compile(r"\broads?\b|highway|rodovi|estrada|transport|logistic|\bponte|\bbridge")
+BM_ESTADOS = {"acre": "AC", "alagoas": "AL", "amapa": "AP", "amazonas": "AM", "bahia": "BA", "ceara": "CE",
+              "distrito federal": "DF", "espirito santo": "ES", "goias": "GO", "maranhao": "MA",
+              "mato grosso do sul": "MS", "mato grosso": "MT", "minas gerais": "MG", "para": "PA", "paraiba": "PB",
+              "parana": "PR", "pernambuco": "PE", "piaui": "PI", "rio de janeiro": "RJ", "rio grande do norte": "RN",
+              "rio grande do sul": "RS", "rondonia": "RO", "roraima": "RR", "santa catarina": "SC", "sao paulo": "SP",
+              "sergipe": "SE", "tocantins": "TO"}
+
+
+def interpretar_banco_mundial(dados):
+    itens = []
+    for a in (dados or {}).get("procnotices") or []:
+        projeto, desc = a.get("project_name") or "", a.get("bid_description") or ""
+        if a.get("procurement_group") != "CS" or "individual" in (a.get("procurement_method_name") or "").lower():
+            continue        # so consultoria, e so de empresa (consultor individual nao interessa)
+        if a.get("notice_type") == "Contract Award" or not RX_BM_RODOVIA.search(sem_acento(projeto + " " + desc)):
+            continue
+        prazo = re.match(r"\d{4}-\d{2}-\d{2}", a.get("submission_deadline_date") or "")
+        if not a.get("id") or not prazo:
+            continue
+        hora = a.get("submission_deadline_time") or ""
+        # 00:00 e como o banco grava "sem hora": vale ate o fim do dia
+        hora = hora if re.fullmatch(r"\d{2}:\d{2}", hora) and hora != "00:00" else "23:59"
+        enc = "%sT%s:00" % (prazo.group(0), hora)
+        if ja_passou(enc):
+            continue
+        onde = sem_acento(projeto + " " + (a.get("contact_organization") or ""))
+        uf = next((s for rx in (r"state of (?:the )?%s\b", r"\b%s\b") for n, s in BM_ESTADOS.items() if re.search(rx % n, onde)), "")
+        ano = re.search(r"\d{4}$", a.get("noticedate") or "")
+        itens.append(registro(
+            "bm-" + a["id"], a.get("contact_organization") or "Banco Mundial", uf,
+            "Seleção de consultoria em programa de infraestrutura rodoviária do Banco Mundial (%s): %s" % (projeto, desc),
+            a.get("bid_reference_no") or a["id"], ano.group(0) if ano else None, enc,
+            "https://projects.worldbank.org/en/projects-operations/procurement-detail/" + a["id"],
+            "Banco Mundial", "", modalidade="Seleção de consultoria (%s)" % (a.get("procurement_method_name") or "Banco Mundial")))
+    return itens
+
+
+def coletar_banco_mundial():
+    return interpretar_banco_mundial(json.loads(_ler_pagina(BM_API)))
+
+
+# --- Portal de Compras Publicas: usado por prefeituras, consorcios e algumas estatais.
+PCP_BASE = "https://www.portaldecompraspublicas.com.br"
+PCP_BUSCAS = ["rodovia"]      # a busca do portal e por trecho do objeto; acrescente termos aqui
+PCP_PAGINAS = 6
+
+
+def interpretar_pcp(html):
+    itens, resto = [], texto_e_links(html)
+    # cada cartao termina no link do processo: o texto entre dois links de processo e de um cartao so
+    pedacos = re.split(r"\[\[(\S*?/processos/[a-z]{2}/[^\s\]]+)\]\]", resto)
+    for texto, href in zip(pedacos[0::2], pedacos[1::2]):
+        texto = texto[max(0, texto.rfind("Nº do Processo:")):]
+        m = re.search(r"Nº do Processo:\s*(\S+)", texto)
+        p = re.search(r"Abertura das Propostas:\s*([^\n]+)", texto)
+        if not m or not p or "recebendo propostas" not in texto.lower():
+            continue
+        enc = ler_data(p.group(1))
+        meio = texto[m.end():p.start()].split("\n")
+        objeto = max((sem_links(l) for l in meio), key=len, default="")
+        if not objeto or ja_passou(enc):
+            continue
+        comprador = re.search(r"Comprador:\s*([^\n]+)", texto)
+        comprador = sem_links(comprador.group(1)) if comprador else ""
+        mod = re.search(r"Modalidade:\s*([^\n]+)", texto)
+        cidade = re.sub(r"^.*?\b(?:municipio|prefeitura(?: municipal)?|municipal) (?:de|do|da|dos|das) ", "", sem_acento(comprador))
+        ano = re.search(r"(20\d{2})\D*$", m.group(1))
+        itens.append(registro(
+            "pcp-" + href.rstrip("/").rsplit("-", 1)[-1], comprador, re.search(r"/processos/([a-z]{2})/", href).group(1).upper(),
+            objeto, m.group(1), ano.group(1) if ano else agora().year, enc, urllib.parse.urljoin(PCP_BASE, href),
+            "Portal de Compras Públicas", re.escape(cidade), modalidade=sem_links(mod.group(1)) if mod else "Licitação"))
+    return itens
+
+
+def coletar_pcp():
+    itens = {}
+    for termo in PCP_BUSCAS:
+        for pagina in range(1, PCP_PAGINAS + 1):
+            html = _ler_pagina(PCP_BASE + "/processos?" + urllib.parse.urlencode(
+                {"objeto": termo, "filtroEspecial": 3, "pagina": pagina}))
+            lote = interpretar_pcp(html)
+            novos = [r for r in lote if r["id"] not in itens]
+            itens.update({r["id"]: r for r in lote})
+            if not novos:
+                break
+            time.sleep(1)
+    return list(itens.values())
+
+
+# --- ARTESP (agencia que regula as concessoes rodoviarias de SP): pagina unica, misturada com contratos e empenhos.
+ARTESP_URL = "https://www.artesp.sp.gov.br/artesp/transparencia/contratos_e_compras_publicas/licitacoes"
+RX_ARTESP_TITULO = re.compile(r"^(CONCORR[ÊE]NCIA|PREG[ÃA]O|AVISO DE CONTRATA[ÇC][ÃA]O|DISPENSA|CHAMAMENTO|CREDENCIAMENTO"
+                              r"|CONTRATO|EMPENHO)\b(.*)$", re.I | re.M)
+
+
+def interpretar_artesp(html):
+    t, itens = texto_e_links(html), []
+    titulos = list(RX_ARTESP_TITULO.finditer(t))
+    for i, m in enumerate(titulos):
+        num = re.search(r"(\d+)\s*/\s*(\d{4})", m.group(2))
+        corpo = t[m.end():titulos[i + 1].start() if i + 1 < len(titulos) else len(t)]
+        sessao = re.search(r"DATA DA SESS[ÃA]O[^:\n]*:\s*([^\n]+)", corpo, re.I)
+        objeto = re.search(r"^OBJETO\s*:\s*(.+?)(?=\n[´`]?\s*[A-ZÇÃÕÁÉÍÓÚÊÔ !º]{4,}\s*:|\Z)", corpo, re.S | re.M)
+        if not num or not sessao or not objeto:      # contratos e empenhos nao tem data de sessao
+            continue
+        enc = ler_data(sessao.group(1))
+        if ja_passou(enc):
+            continue
+        itens.append(registro(
+            "artesp-%s-%s" % (num.group(1), num.group(2)), "AGENCIA DE TRANSPORTE DO ESTADO DE SAO PAULO - ARTESP", "SP",
+            objeto.group(1), num.group(1), num.group(2), enc, ARTESP_URL, "site da ARTESP", r"artesp",
+            modalidade=(m.group(1) + m.group(2)[:m.group(2).find(num.group(0))]).strip(" ºNnº°.").title()))
+    return itens
+
+
+def coletar_artesp():
+    return interpretar_artesp(_ler_pagina(ARTESP_URL))
+
+
+# --- DER-SE: uma tabela por ano (Modalidade / No, Objeto, Valor, Data de Abertura, Status, Arquivos).
+DERSE_URL = "https://der.se.gov.br/acervo_licitacoes/"
+
+
+def interpretar_derse(html):
+    p, itens = _Tabelas(), []
+    p.feed(html)
+    for tab in p.tabelas:
+        for l in tab["linhas"]:
+            m = re.search(r"(\d+)\s*/\s*(\d{4})", l[0]["texto"]) if len(l) >= 5 else None
+            enc = ler_data(l[3]["texto"]) if m else None
+            if not enc or ja_passou(enc) or re.search(r"finaliz|suspens|revog|anulad|cancel|desert|fracass", sem_acento(l[4]["texto"])):
+                continue
+            itens.append(registro(
+                "derse-%s-%s" % (m.group(1), m.group(2)), "DEPARTAMENTO DE ESTRADAS DE RODAGEM DE SERGIPE - DER-SE", "SE",
+                l[1]["texto"], m.group(1), m.group(2), enc, DERSE_URL, "site do DER-SE", r"infra-?estrutura rodoviaria|\bder\b|rodagem",
+                modalidade=re.sub(r"\s*n[º°o.]*\s*\d+.*$", "", l[0]["texto"], flags=re.I), situacao=l[4]["texto"], valor=ler_valor(l[2]["texto"])))
+    return itens
+
+
+def coletar_derse():
+    return interpretar_derse(_ler_pagina(DERSE_URL))
+
+
+# --- DER-RJ: a lista (5 mais novas) so tem data de publicacao e titulo; prazo e objeto ficam na pagina de cada uma.
+DERRJ_BASE = "https://www.der.rj.gov.br/"
+
+
+def interpretar_derrj_lista(html):
+    return [(m.group(1), sem_links(m.group(2))) for m in
+            re.finditer(r"\[\[\S*?licitacao_completo\.asp\?ident=(\d+)\]\]([^\n]*)", texto_e_links(html))]
+
+
+def interpretar_derrj_detalhe(html, ident, titulo):
+    t = texto_e_links(html)
+    campo = lambda rx: next((m.group(1).strip() for m in [re.search(rx, t, re.I)] if m), "")
+    objeto = campo(r"\bOBJETO\s*:\s*([^\n]+)")
+    data = campo(r"DATA (?:DA |DE )?(?:ABERTURA|LIMITE)[^:\n]*:\s*([^\n]+)")
+    enc = ler_data(data)
+    hora = re.search(r"(\d{1,2})\s*(?:h|:)\s*(\d{2})?", campo(r"Prazo para recebimento das propostas\s*:\s*([^\n]+)"))
+    if enc and enc.endswith("T00:00:00") and hora:
+        enc = "%sT%02d:%s:00" % (enc[:10], int(hora.group(1)), hora.group(2) or "00")
+    if not enc or ja_passou(enc) or re.search(r"homologa", sem_acento(t)):
+        return None
+    num = re.search(r"(\d+)\s*/\s*(20\d{2})", titulo)
+    return registro("derrj-" + ident, "DEPARTAMENTO DE ESTRADAS DE RODAGEM DO RIO DE JANEIRO - DER-RJ", "RJ",
+                    objeto or titulo, num.group(1) if num else ident, num.group(2) if num else enc[:4], enc,
+                    DERRJ_BASE + "licitacao_completo.asp?ident=" + ident, "site do DER-RJ", r"rodagem|\bder\b",
+                    modalidade=(campo(r"\bMODALIDADE\s*:\s*([^\n]+)") or titulo)[:80],
+                    valor=ler_valor(campo(r"VALOR ESTIMADO\s*:\s*([^\n]+)")))
+
+
+def coletar_derrj():
+    itens = []
+    for ident, titulo in interpretar_derrj_lista(_ler_pagina(DERRJ_BASE + "licita.asp"))[:10]:
+        r = interpretar_derrj_detalhe(_ler_pagina(DERRJ_BASE + "licitacao_completo.asp?ident=" + ident), ident, titulo)
+        if r:
+            itens.append(r)
+        time.sleep(0.8)
+    return itens
+
+
+# --- SEINF-RR: lista por ano, com o numero e o comeco do objeto; prazo e valor ficam na pagina de cada edital.
+SEINFRR_BASE = "https://seinf.rr.gov.br/"
+
+
+def interpretar_seinfrr_lista(html):
+    saida = []
+    for href, titulo, resumo in re.findall(
+            r"\[\[(https?://seinf\.rr\.gov\.br/download/[^\]]+)\]\]([^\n\[]+)([^\[]*)", texto_e_links(html)):
+        num = re.search(r"(\d+)\s*/\s*(20\d{2})", titulo)
+        if num and re.search(r"concorrencia|pregao|tomada|credenciamento", sem_acento(titulo)):
+            aviso = re.search(r"adiamento|revoga|suspens|cancela|anula|resultado|errata", sem_acento(titulo))
+            objeto = re.search(r"OBJETO\s*:\s*([^\n]+)", resumo, re.I)
+            saida.append({"href": href, "titulo": titulo.strip(), "objeto": objeto.group(1) if objeto else "", "numero": int(num.group(1)), "ano": num.group(2),
+                          "aviso": aviso.group(0) if aviso else ""})
+    # edital com aviso de adiamento sem data, revogacao etc. nao e tratado como aberto
+    parados = {(r["numero"], r["ano"]) for r in saida if r["aviso"] in ("adiamento", "revoga", "suspens", "cancela", "anula")}
+    return [r for r in saida if not r["aviso"] and (r["numero"], r["ano"]) not in parados]
+
+
+def interpretar_seinfrr_detalhe(html, r):
+    t = texto_e_links(html)
+    campo = lambda rx: next((m.group(1).strip() for m in [re.search(rx + r"\s*:?\s*\n?\s*([^\n]+)", t, re.I)] if m), "")
+    enc = ler_data(campo(r"Data da Abertura da Sess[ãa]o") + " " + campo(r"\nHor[áa]rio"))
+    objeto = campo(r"\bOBJETO") or r["objeto"]
+    if not enc or ja_passou(enc) or not objeto:
+        return None
+    return registro("seinfrr-%s-%s-%s" % (r["numero"], r["ano"], re.sub(r"\W+", "", sem_acento(r["titulo"]))[:12]),
+                    "SECRETARIA DE ESTADO DA INFRAESTRUTURA DE RORAIMA - SEINF-RR", "RR", objeto, r["numero"], r["ano"], enc,
+                    r["href"], "site da SEINF-RR", r"infraestrutura|roraima",
+                    modalidade=re.sub(r"^edital (de )?|\s*[-–]?\s*(edital )?n[º°o.]*\s*\d+.*$|^edital\s*[-–]\s*", "", r["titulo"], flags=re.I).strip(" -–").title(),
+                    valor=ler_valor(campo(r"Valor Total Estimado")))
+
+
+def coletar_seinfrr():
+    inicio, lista, ano = time.time(), [], agora().year
+    for a in (ano, ano + 1):
+        for pagina in (1, 2):
+            try:
+                lista += interpretar_seinfrr_lista(_ler_pagina(SEINFRR_BASE + "download-category/%d/%s" % (a, "page/2/" if pagina == 2 else "")))
+            except Exception:  # noqa: BLE001 - a pagina 2 ou o ano seguinte podem nao existir
+                if a == ano and pagina == 1:
+                    raise
+                break
+    itens = []
+    for r in lista[:30]:
+        if time.time() - inicio > FONTES_NOVAS_TEMPO_MAX:
+            break
+        d = interpretar_seinfrr_detalhe(_ler_pagina(r["href"]), r)
+        if d:
+            itens.append(d)
+        time.sleep(0.8)
+    return itens
+
+
+# --- CODEVASF (estatal, licita pela Lei 13.303): uma lista por superintendencia e ano; prazo na pagina de cada edital.
+# So abrimos os editais cujo titulo fala de rodovia/estrada/ponte E de servico de consultoria.
+CODEVASF_UNIDADES = {
+    "sede-brasilia-df": "DF", "1a-superintendencia-regional-montes-claros-mg": "MG", "2a-superintendencia-regional-bom-jesus-da-lapa-ba": "BA",
+    "3a-superintendencia-regional-petrolina-pe": "PE", "4a-superintendencia-regional-aracaju-se": "SE", "5a-superintendencia-regional-penedo-al": "AL",
+    "6a-superintendencia-regional-juazeiro-ba": "BA", "7a-superintendencia-regional-teresina-pi": "PI", "8a-superintendencia-regional-sao-luis-ma": "MA",
+    "9a-superintendencia-regional-goiania-go": "GO", "10a-superintendencia-regional-palmas-to": "TO", "11a-superintendencia-regional-macapa-ap": "AP",
+    "12a-superintendencia-regional-natal-rn": "RN", "13a-superintendencia-regional-joao-pessoa-pb": "PB", "14a-superintendencia-regional-fortaleza-ce": "CE",
+    "15a-superintendencia-regional-recife-pe": "PE", "16a-superintendencia-regional-belo-horizonte-mg": "MG"}
+
+
+def interpretar_codevasf_lista(html):
+    saida = []
+    for href, titulo in re.findall(r"\[\[([^\]]*/editais-publicados-em-\d{4}/[^\]]+)\]\]([^\n\[]+)", texto_e_links(html)):
+        m = re.search(r"Edital\s*(?:n[º°o.]*\s*)?(\d+)\s*/\s*(\d{4})\s*[-–]?\s*(.*)", titulo, re.I)
+        t = sem_acento(titulo)
+        if m and RX_CONSULTORIA.search(t) and (RX_CONTEXTO_VIARIO.search(t) or RX_TEXTO_RODOVIA.search(t)):
+            saida.append({"href": href, "numero": m.group(1), "ano": m.group(2), "objeto": m.group(3).strip()})
+    return saida
+
+
+def interpretar_codevasf_detalhe(html, r, uf):
+    t = texto_e_links(html)
+    data = re.search(r"Data de Abertura\s*:\s*([^\n]+)", t, re.I)
+    enc = ler_data(data.group(1)) if data else None
+    if not enc or ja_passou(enc):
+        return None
+    objeto = re.search(r"^Objeto\s*:?\s*\n([^\n]+)", t, re.I | re.M)
+    return registro("codevasf-%s-%s-%s" % (uf.lower(), r["numero"], r["ano"]),
+                    "COMPANHIA DE DESENVOLVIMENTO DOS VALES DO SAO FRANCISCO E DO PARNAIBA - CODEVASF", uf,
+                    objeto.group(1) if objeto and len(objeto.group(1)) > 30 else r["objeto"], r["numero"], r["ano"], enc,
+                    r["href"], "site da CODEVASF", r"codevasf|vale do sao francisco|vales do sao francisco",
+                    modalidade="Licitação Eletrônica (Lei 13.303/2016)",
+                    valor=ler_valor(t[t.find("Valor estimado"):] if "Valor estimado" in t else ""))
+
+
+def coletar_codevasf():
+    inicio, ano, itens, lidas = time.time(), agora().year, [], 0
+    # o endereco muda todo ano (editais2026... / ...publicados-em-2026); o do ano seguinte pode ainda nao existir
+    for a in (ano, ano + 1):
+        for unidade, uf in CODEVASF_UNIDADES.items():
+            if time.time() - inicio > FONTES_NOVAS_TEMPO_MAX:
+                break
+            url = "https://editais%d.codevasf.gov.br/licitacoes/%s/licitacoes-lei-13-303-2016/editais-publicados-em-%d" % (a, unidade, a)
+            try:
+                lista = interpretar_codevasf_lista(_ler_pagina(url, 30))
+            except Exception as e:  # noqa: BLE001
+                if a > ano or lidas == 0 and unidade != "sede-brasilia-df":
+                    break        # endereco do ano seguinte ainda nao existe, ou o site todo esta fora
+                print("  aviso: CODEVASF %s nao abriu (%s)" % (unidade, e))
+                continue
+            lidas += 1
+            for r in lista[-15:]:
+                try:
+                    d = interpretar_codevasf_detalhe(_ler_pagina(r["href"], 30), r, uf)
+                except Exception as e:  # noqa: BLE001
+                    print("  aviso: nao abri %s (%s)" % (r["href"], e))
+                    continue
+                if d:
+                    itens.append(d)
+                time.sleep(0.6)
+            time.sleep(0.6)
+    if not lidas:
+        raise OSError("nenhuma lista da CODEVASF abriu")
+    return itens
+
+
+FONTES_NOVAS = [
+    ("Banco Mundial", coletar_banco_mundial),
+    ("Portal de Compras Publicas", coletar_pcp),
+    ("ARTESP", coletar_artesp),
+    ("DER-SE", coletar_derse),
+    ("DER-RJ", coletar_derrj),
+    ("SEINF-RR", coletar_seinfrr),
+    ("CODEVASF", coletar_codevasf),
+]
+
+
+def _ler_fonte(nome, funcao):
+    """Le uma fonte sem nunca derrubar a coleta: em caso de erro, avisa e devolve lista vazia."""
+    try:
+        itens = funcao()
+        sys.stdout.write("%s: %d licitacao(oes) aberta(s) lida(s).\n" % (nome, len(itens)))
+        return itens
+    except Exception as e:  # noqa: BLE001
+        sys.stdout.write("::warning title=Fonte fora do ar::%s: nao foi possivel ler (%s). A coleta segue sem ela.\n" % (nome, e))
+        return []
+
+
+def semelhanca(a, b):
+    """De 0 a 1: quanto do texto menor esta no maior (o PNCP costuma resumir o objeto). O segundo valor diz se os
+    numeros do texto menor (rodovia, km, extensao) aparecem todos no maior."""
+    pal = lambda t: {p for p in re.findall(r"[a-z0-9]+", sem_acento(t)) if len(p) > 3 or p.isdigit()}
+    a, b = sorted((pal(a), pal(b)), key=len)
+    return (len(a & b) / len(a) if a else 0.0), {p for p in a if p.isdigit()} <= b
+
+
+def numeros_da_licitacao(numero):
+    """'000054', 'CE0035' e '90017' viram {54}, {35} e {90017, 17} (o Compras.gov soma 90000 ao numero do orgao)."""
+    m = re.search(r"\d+", str(numero or "").replace(".", ""))
+    n = int(m.group(0)) if m else 0
+    return {n, n - 90000} if 90000 < n < 100000 else {n}
+
+
+def achar_no_pncp(rec, casar, do_pncp):
+    """Id da mesma licitacao entre as que vieram do PNCP, ou None.
+    Mesmo orgao, UF e ano, e: numero igual com objeto parecido; ou, se o numero for outro (a GOINFRA usa um numero
+    no site e outro no PNCP), objeto quase identico com a mesma data de sessao."""
+    if not casar:
+        return None
+    nums = numeros_da_licitacao(rec["numero"])
+    for r in do_pncp:
+        if r["uf"] != rec["uf"] or r["ano"] != rec["ano"] or not re.search(
+                casar, sem_acento("%s %s" % (r["orgao"], r.get("unidade") or ""))):      # a GOINFRA sai no PNCP como "Estado de Goias"
+            continue
+        parecido, numeros_batem = semelhanca(r["objeto"], rec["objeto"])
+        if parecido >= 0.35 and nums & numeros_da_licitacao(r["numero"]):
+            return r["id"]
+        if parecido >= 0.85 and numeros_batem and rec["encerramento"] and (r["encerramento"] or "")[:10] == rec["encerramento"][:10]:
+            return r["id"]
+    return None
+
+
 # ------------------------------------------------------------------- modos
 
 RX_SERVICOS, RX_CONTEXTOS, RX_EXCLUIR = montar_regex(SERVICOS), montar_regex(CONTEXTOS), montar_regex(PALAVRAS_EXCLUIR)
@@ -916,6 +1378,10 @@ def coletar():
                         coletados[rec["id"]] = rec
         return falhas
 
+    # As fontes novas sao lidas em paralelo com o PNCP, para nao somar tempo a coleta
+    leitor = ThreadPoolExecutor(max_workers=4)
+    pedidos = [leitor.submit(_ler_fonte, nome, f) for nome, f in ([] if os.environ.get("RADAR_SEM_FONTES_NOVAS") else FONTES_NOVAS)]
+
     falhas = rodada(pares)
     pncp_fora = ok == 0 and _pncp["sucessos"] == 0
     if falhas and time.time() < prazo_final and not pncp_fora:      # uma segunda chance para o que falhou
@@ -926,12 +1392,19 @@ def coletar():
     # Fontes que nao estao no PNCP (sites proprios dos orgaos)
     lista_derpr = coletar_derpr()
     extras = (coletar_goinfra() or []) + (coletar_dermg() or []) + (lista_derpr or []) + (coletar_ro() or [])
+    for p in pedidos:
+        try:
+            extras += p.result(timeout=max(30, 600 - (time.time() - inicio)))
+        except Exception:  # noqa: BLE001 - fonte lenta demais: segue sem ela
+            print("  aviso: uma das fontes novas demorou demais e ficou de fora desta coleta.")
+    leitor.shutdown(wait=False, cancel_futures=True)
+    anterior = ler_json(ARQUIVO, {})
+    # compara tambem com o que o PNCP trouxe nas coletas anteriores (ele pode estar fora do ar agora)
+    do_pncp = [r for r in list(coletados.values()) + lista_de_itens(anterior) if r.get("link_pncp")]
+    repetidas = set()
     for rec in extras:
-        casar = rec.pop("_casar", "")
-        num = re.sub(r"\D", "", str(rec["numero"]).split(" ")[0]).lstrip("0")
-        if casar and any((re.sub(r"\D", "", str(r["numero"]).split("/")[0]).lstrip("0"), r["ano"]) == (num, rec["ano"])
-                         and r["uf"] == rec["uf"] and re.search(casar, sem_acento(r["orgao"]))
-                         for r in coletados.values() if not str(r["id"]).startswith(("goinfra-", "dermg-", "derpr-", "ro-"))):
+        if achar_no_pncp(rec, rec.pop("_casar", ""), do_pncp):
+            repetidas.add(rec["id"])
             continue    # a mesma licitacao ja veio do PNCP
         classificar(rec)
         if rec["relevante"] or rec["rodoviario"]:
@@ -945,7 +1418,6 @@ def coletar():
         print("Poucas consultas deram certo; a lista anterior foi mantida.")
         sys.exit(1)
 
-    anterior = ler_json(ARQUIVO, {})
     # Quando o PNCP esta fora do ar, a coleta NAO falha mais: guarda o que veio dos sites proprios,
     # mantem as licitacoes do PNCP da coleta anterior e mantem a data "gerado_em" antiga (o site
     # avisa quando a lista passa de um dia). So falha se o PNCP estiver fora ha mais de PNCP_FORA_ALERTA_H horas.
@@ -966,6 +1438,8 @@ def coletar():
         print("::%s title=PNCP fora do ar::%s" % ("error" if alerta_pncp else "warning", msg), flush=True)
     antigos = {r["id"]: classificar(r) for r in lista_de_itens(anterior) if r.get("id")}   # reaplica as regras atuais
     primeira = not antigos
+    for id_ in repetidas:       # entrou pelo site do orgao quando o PNCP estava fora; agora a do PNCP basta
+        antigos.pop(id_, None)
     if lista_derpr:     # a pagina do DER-PR so lista o que esta aberto e nao tem prazo: o que sumiu dela saiu da lista
         for id_ in [i for i in antigos if str(i).startswith("derpr-") and i not in coletados]:
             del antigos[id_]
@@ -980,7 +1454,8 @@ def coletar():
             novas.append(rec)
         antigos[id_] = rec
     itens = [r for r in antigos.values() if (r["relevante"] or r["rodoviario"])
-             and (not isinstance(r.get("encerramento"), str) or r["encerramento"] >= limite_encerradas)]
+             and (r["encerramento"] if isinstance(r.get("encerramento"), str)     # sem prazo: sai se sumiu do site ha DIAS_GUARDAR dias
+                  else r.get("ultima_vez") or "9999") >= limite_encerradas]
     itens.sort(key=lambda r: r.get("encerramento") or "9999")
     gravar_json(ARQUIVO, {"gerado_em": gerado_s, "consultas": len(pares),
                           "consultas_com_erro": len(pares) - ok, "itens": itens})
