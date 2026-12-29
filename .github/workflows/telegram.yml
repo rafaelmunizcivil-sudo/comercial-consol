@@ -1,0 +1,28 @@
+name: Ligar ou testar o Telegram
+
+# Roda quando este arquivo entra na main e pelo botao "Run workflow".
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/telegram.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  testar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Achar o grupo e mandar a mensagem de teste
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python avisar_telegram.py --teste

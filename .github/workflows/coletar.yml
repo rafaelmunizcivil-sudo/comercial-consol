@@ -52,6 +52,14 @@ jobs:
           done
           exit 1
 
+      - name: Avisar no Telegram
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python avisar_telegram.py
+
       - name: Avisar licitações novas
         if: ${{ hashFiles('novas.md') != '' }}
         env:
@@ -70,7 +78,7 @@ jobs:
         run: |
           gh issue create --title "Prazos chegando" --body-file prazos.md
 
-      - name: Falhar se o PNCP estiver fora há muito tempo
+      - name: Falhar se o PNCP estiver fora há muito tempo ou o Telegram precisar de conserto
         if: ${{ hashFiles('alerta.md') != '' }}
         run: |
           cat alerta.md
