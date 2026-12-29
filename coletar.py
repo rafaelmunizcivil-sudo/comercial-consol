@@ -1300,6 +1300,7 @@ RX_CONSULTORIA = re.compile(
     r"|aerolevantamento|levantamento (?:topografico|cadastral|aerofotogrametrico|planialtimetrico|de campo)"
     r"|monitoramento|instrumenta[cr]|auscultacao|inspe[cr][ca]o (?:de|das|dos|da) (?:obras?|pontes?|oae|pavimento|rodovia|estruturas?)"
     r"|apoio (?:tecnico )?(?:a|ao|na|no) (?:fiscaliza|gerenciament|supervis)|assessoria tecnica|georreferenc|\bbim\b|licenciamento ambiental|desapropria"
+    r"|engenharia consultiva|gerencia de pavimento|\biri\b|\bfwd\b|irregularidade (?:longitudinal|do pavimento)"
     r"|avaliacao tecnica independente|controle tecnologico|verificacao independente|auditoria tecnica|controle de qualidade das obras|ensaios (?:de|e) (?:laboratorio|campo)"
 )
 
@@ -1310,12 +1311,14 @@ RX_FORA_ESCOPO = re.compile(r"incendio|bombeiro|\bppci\b|indigena|quilombola")
 RX_FORA_MODAL = re.compile(r"hidrovi|portuari|ferrovi|aeroport|aeroviari|dragagem|eclusa|navegacao|metroviari|\bvlt\b")
 # Estudo/licenca ambiental isolado nao interessa; so entra se tiver projeto, supervisao ou gerenciamento junto.
 RX_AMBIENTAL = re.compile(r"ambienta|\bpba\b|\beia\b|\brima\b|passivo|supressao vegetal|fauna|flora|licenciamento|compensacao")
-RX_NUCLEO = re.compile(r"projetos? (?:basico|executivo|de engenharia|geometrico)|supervis.{0,40}obra|fiscaliza.{0,40}obra|contratacao (?:semi-?)?integrada")
+RX_NUCLEO = re.compile(r"projetos? (?:basico|executivo|de engenharia|geometrico)|supervis.{0,40}obra|fiscaliza.{0,40}obra|(?:supervis|fiscaliza).{0,60}rodovi|contratacao (?:semi-?)?integrada")
 # Para orgaos so de rodovia, basta o objeto falar de obra rodoviaria (nao precisa escrever a palavra "rodovia")
 RX_CONTEXTO_VIARIO = re.compile(
     r"pavimenta|restaura|duplica|\bponte|viaduto|obras? de arte|\btrechos?\b|\bkm\b|travessia|contorno|interseca|\btrevo|talude|encosta"
-    r"|conservacao|manutencao rodoviari|acesso rodoviari|implantacao e pavimenta|terraplen|drenagem|sinalizacao|qualidade das obras|obras rodoviari"
+    r"|conservacao|manutencao rodoviari|acesso rodoviari|implantacao e pavimenta|terraplen|drenagem|sinalizacao|qualidade das obras|obras rodoviari|operac(?:ao|oes) rodoviari|pavimentos?\b"
 )
+# "acesso ao Hospital Regional" diz onde fica a obra; nao quer dizer que a obra seja um hospital
+RX_LUGAR_DE_REFERENCIA = re.compile(r"\b(?:acesso|proximo|junto|ate|entre)\s+(?:ao?s?|do|da|de|o)?\s*(?:hospital|escola|universidade|campus|estadio|cemiterio|museu)\w*")
 
 
 # "conforme projeto basico" e so referencia a um projeto que ja existe (a obra e de execucao): nao conta como consultoria
@@ -1327,7 +1330,7 @@ def classificar(rec):
     orgao = sem_acento(rec.get("orgao"))
     objeto = sem_acento(rec.get("objeto"))
     rec["rodoviario"] = bool(RX_ORGAO_RODOVIARIO.search(orgao))
-    barrado = bool(RX_EXCLUIR.search(objeto)) or (bool(RX_URBANO.search(objeto)) and not RX_RODOVIA_FORTE.search(objeto))
+    barrado = bool(RX_EXCLUIR.search(RX_LUGAR_DE_REFERENCIA.sub(" ", objeto))) or (bool(RX_URBANO.search(objeto)) and not RX_RODOVIA_FORTE.search(objeto))
     servico = bool(RX_SERVICOS.search(objeto))
     texto_rodovia = bool(RX_TEXTO_RODOVIA.search(objeto))
     consultoria = bool(RX_CONSULTORIA.search(RX_REFERENCIA_PROJETO.sub(' ', objeto)))
